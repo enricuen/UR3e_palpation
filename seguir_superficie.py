@@ -248,8 +248,9 @@ class SeguidorSuperficie(Node):
         self.cambiar_estado(ESTABILIZANDO)
         self.t_ok = time.monotonic()
 
+    # Temporizador a 100 Hz. Mide retrasos y captura errores.
     def bucle(self):
-        if not self.activo:
+        if not self.activo: # si lazo apagado no hace nada
             return
         try:
             self._bucle()
