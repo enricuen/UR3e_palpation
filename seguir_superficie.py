@@ -21,6 +21,7 @@ Uso:
     ros2 run palpado_ur seguir_superficie --ros-args -p distancia:=0.02 -p fuerza_objetivo:=1.5
 """
 #hdfkughdfg
+#hdjuhdfw
 
 import csv
 import os
