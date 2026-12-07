@@ -259,42 +259,49 @@ class SeguidorSuperficie(Node):
             self.motivo = f'excepción en el lazo: {e}'
             self.get_logger().error(self.motivo)
             self.finalizar()
-
+    # ciclo de control del lazo: VIGILA LLEGADA DATOS -> LEE POSICIÓN TCP -> CALCULA FUERZA CONTACTO -> EJECUTA MÁQUINA DE ESTADOS
     def _bucle(self):
         ahora = time.monotonic()
+       # Vigilancia: si no llegan datos de fuerza en 0,1 s, abortar sin retirarse
         if self.t_fuerza is None or ahora - self.t_fuerza > 0.1:
             self.abortar('no llegan datos del sensor de fuerza', retirar=False)
             return
+        # Posición actual de la punta (TF)
         try:
             p, R = self.punta()
         except tf2_ros.TransformException as e:
             self.abortar(f'TF no disponible: {e}', retirar=False)
             return
         self.z_actual = p[2]
-        # Rotación del sensor actualizada a ritmo del lazo (la orientación no cambia)
+        
+        # Rotación sensor -> base
         try:
             tf = self.tf_buffer.lookup_transform(self.frame_base, self.frame_fuerza, Time())
             q = tf.transform.rotation
             self.R_fuerza = ut.quat_a_matriz(q.x, q.y, q.z, q.w)
         except tf2_ros.TransformException:
             pass
-
+        # Fuerza de contacto con signo: positiva = apretando contra la superficie
         f = abs(self.fz) if self.signo == 0 else self.signo * self.fz
         e = self.estado
 
+        # MÁQUINA DE ESTADOS
         if e == BAJANDO:
+            # baja despacio; el contacto lo detecta cb_fuerza
             if self.z_inicio - p[2] > self.baj_max:
                 self.abortar(f'sin contacto tras bajar {self.baj_max*1000:.0f} mm')
                 return
             self.enviar(vz=-self.v_baj)
 
         elif e == ESTABILIZANDO:
+            # regula la altura hasta llegar a fuerza_objetivo
             _, vz = ut.ley_seguimiento(f, self.f_ref, self.kp, self.bm, 0.0, self.e_par, 0.0,
                                        self.vz_max)
             self.enviar(vz=vz)
             if abs(f - self.f_ref) > 0.3:
                 self.t_ok = ahora
             elif ahora - self.t_ok > 0.5:
+                # 0,5 s seguidos dentro de ±0,3 N, empieza a avanzar desde aquí
                 self.p_inicio = p.copy()
                 self.cambiar_estado(SIGUIENDO)
             if ahora - self.t_estado > 5.0:
@@ -303,20 +310,26 @@ class SeguidorSuperficie(Node):
                 self.abortar('se salió de limite_z estabilizando')
 
         elif e == SIGUIENDO:
+            # Se traza el recorrido en XY basado en la dirección pedida
             s = float(np.dot(p[:2] - self.p_inicio[:2], self.dir))
             if s >= self.distancia:
+                # objetivo alcanzado: parar y subir
                 self.enviar()
                 self.z_fin = p[2]
                 self.cambiar_estado(SUBIENDO)
                 return
             if abs(p[2] - self.z_contacto) > self.lim_z:
+                # se ha salido de los límites en z respecto al primer contacto
                 self.abortar(f'altura fuera de ±{self.lim_z*1000:.0f} mm respecto al contacto')
                 return
+            # Ley de control: avance + corrección vertical
             self.pendiente.agregar(s, p[2])
             v, vz = ut.ley_seguimiento(f, self.f_ref, self.kp, self.bm, self.v_av, self.e_par,
                                        self.pendiente.pendiente(), self.vz_max)
-            self.enviar(self.dir * v, vz)
+            self.enviar(self.dir * v, vz) # se corrige la Z mandada
             self.registro.append([ahora - self.t0, s, p[0], p[1], p[2], f, v, vz])
+
+           # Cada 0,5 s se escribe línea de estado en la terminal y se dibuja la nube en RViz
             if ahora - self.t_log > 0.5:
                 self.t_log = ahora
                 self.get_logger().info(f's = {s*1000:5.1f} mm | F = {f:4.2f} N | '
@@ -325,6 +338,7 @@ class SeguidorSuperficie(Node):
                 self.publicar_nube()
 
         elif e == SUBIENDO:
+            # sube 'subida' desde donde terminó y acaba
             if p[2] - self.z_fin >= self.subida:
                 self.get_logger().info('Recorrido completado.')
                 self.finalizar()
@@ -332,17 +346,20 @@ class SeguidorSuperficie(Node):
                 self.enviar(vz=self.v_sub)
 
         elif e == ABORTANDO:
+            # Se retira 5 mm hacia arriba como máximo 3 s y acaba
             if p[2] - self.z_aborto >= 0.005 or ahora - self.t_estado > 3.0:
                 self.finalizar()
             else:
                 self.enviar(vz=self.v_sub)
 
-    # ------------------------------------------------------------------ controladores
+    # CONTROLADORES
+
+    # Devuelve {nombre_controlador: estado} ('active' / 'inactive')
     def controladores(self):
         res = self.esperar(self.cli_lista.call_async(ListControllers.Request()), 5,
                            'list_controllers')
         return {c.name: c.state for c in res.controller}
-
+    # Activa y desactiva controladores necesarios
     def switch(self, activar, desactivar):
         req = SwitchController.Request()
         req.activate_controllers = activar
@@ -352,7 +369,8 @@ class SeguidorSuperficie(Node):
         req.timeout = DurationMsg(sec=3)
         res = self.esperar(self.cli_switch.call_async(req), 5, 'switch_controller')
         return res.ok
-
+       
+    # Comprobaciones previas, cero del sensor y cambio a twist_controller.
     def preparar(self):
         self.get_logger().info('Esperando TF, sensor y controller_manager...')
         for cli in (self.cli_lista, self.cli_switch, self.cli_cero):
@@ -361,20 +379,25 @@ class SeguidorSuperficie(Node):
         t0 = time.monotonic()
         while True:
             try:
-                p, R = self.punta()
+                p, R = self.punta() # Posición de la punta por TF
                 break
             except tf2_ros.TransformException:
                 if time.monotonic() - t0 > 10:
                     raise RuntimeError(f'No hay TF {self.frame_base} -> {self.frame_brida}')
                 time.sleep(0.1)
+
+        # Llegan mensajes del sensor de fuerza
         while self.t_fuerza is None:
             if time.monotonic() - t0 > 10:
                 raise RuntimeError('No llegan mensajes de fuerza')
             time.sleep(0.05)
+           
+        # Aviso si el palo no apunta hacia abajo
         eje = R @ np.array([0, 0, 1.0])
         if eje[2] > -0.95:
             self.get_logger().warn(f'El palo no está vertical (eje Z herramienta = {eje.round(2)})')
-
+        
+        # Controladores: twist_controller existe y el robot está controlado (External Control)
         estados = self.controladores()
         if estados.get('twist_controller') is None:
             raise RuntimeError('No existe twist_controller en este driver')
@@ -387,12 +410,13 @@ class SeguidorSuperficie(Node):
         res = self.esperar(self.cli_cero.call_async(Trigger.Request()), 5, 'zero_ftsensor')
         if not res.success:
             raise RuntimeError(f'zero_ftsensor falló: {res.message}')
-        time.sleep(0.6)
+        time.sleep(0.6) # dejar que el filtro se asiente
         if abs(self.fz) > 0.5 * self.f_cont:
             raise RuntimeError(f'Tras poner a cero la fuerza Z sigue en {self.fz:.2f} N: '
                                '¿está tocando algo o vibrando?')
 
         # 2) cambiar a control por velocidad cartesiana
+        # se guarda el controlador activo actual para devolverlo al final
         self.controladores_previos = [c for c in ('scaled_joint_trajectory_controller',
                                                   'joint_trajectory_controller')
                                       if estados.get(c) == 'active']
@@ -402,17 +426,19 @@ class SeguidorSuperficie(Node):
                 raise RuntimeError('No se pudo activar twist_controller')
         time.sleep(0.2)
         self.get_logger().info('twist_controller activo.')
-
+       
+        # 3) arrancar: referencias iniciales, estado BAJANDO y temporizador del lazo
         self.z_inicio = p[2]
         self.z_actual = p[2]
         self.t0 = time.monotonic()
         self.cambiar_estado(BAJANDO)
         self.activo = True
         self.create_timer(self.dt, self.bucle, callback_group=self.grupo_ctrl)
-
+       
+    # Al salir, para el robot y devuelve el control al controlador de trayectorias.
     def restaurar(self):
-        self.activo = False
-        self.parar()
+        self.activo = False # apagar lazo
+        self.parar() # velocidad a 0
         try:
             estados = self.controladores()
             if estados.get('twist_controller') == 'active':
@@ -427,7 +453,9 @@ class SeguidorSuperficie(Node):
                 '  ros2 control switch_controllers --deactivate twist_controller '
                 '--activate scaled_joint_trajectory_controller')
 
-    # ------------------------------------------------------------------ salida
+    # SALIDA
+   
+    # Publica en /perfil_contacto los puntos recorridos (1 de cada 5) para verlos en RViz.   
     def publicar_nube(self):
         if not self.registro:
             return
@@ -435,8 +463,9 @@ class SeguidorSuperficie(Node):
         h.frame_id = self.frame_base
         h.stamp = self.get_clock().now().to_msg()
         pts = [r[2:5] for r in self.registro[::5]]
-        self.pub_nube.publish(point_cloud2.create_cloud_xyz32(h, pts))
+        self.pub_nube.publish(point_cloud2.create_cloud_xyz32(h, pts)) # x, y, z
 
+    # Guarda CSV (todas las columnas) y PLY (x, y, z), y escribe un resumen.
     def guardar(self):
         if not self.registro:
             return
@@ -447,6 +476,8 @@ class SeguidorSuperficie(Node):
             w.writerow(['t', 's', 'x', 'y', 'z', 'fuerza', 'v_avance', 'vz'])
             w.writerows(self.registro)
         ut.guardar_ply(base + '.ply', [r[2:5] for r in self.registro])
+       
+        # estadísticas de fuerza y variación de altura
         fuerzas = np.array([r[5] for r in self.registro])
         z = np.array([r[4] for r in self.registro])
         self.get_logger().info(
@@ -456,7 +487,9 @@ class SeguidorSuperficie(Node):
 
 
 def main():
+   # Inicializa ROS sin su gestor de Ctrl+C para que sea una excepción normal y dé tiempo a parar el robot antes de cerrar.
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    # Crea el nodo y pone el ejecutor de ROS en un hilo aparte
     nodo = SeguidorSuperficie()
     ejecutor = MultiThreadedExecutor()
     ejecutor.add_node(nodo)
@@ -464,6 +497,7 @@ def main():
     try:
         nodo.preparar()
         while not nodo.terminado.wait(0.1):
+            # esperar a que la máquina llegue a FIN
             pass
         if nodo.motivo:
             nodo.get_logger().warn(f'Terminado con aborto: {nodo.motivo}')
@@ -472,6 +506,7 @@ def main():
     except Exception as e:  # noqa: BLE001
         nodo.get_logger().error(str(e))
     finally:
+        # parar, restaurar controladores, guardar datos y cerrar ROS
         nodo.restaurar()
         nodo.guardar()
         nodo.publicar_nube()
