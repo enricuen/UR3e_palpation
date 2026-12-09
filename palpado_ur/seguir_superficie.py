@@ -18,7 +18,9 @@ el robot seguiría con la última velocidad: ten la mano en la parada del pendan
 
 Uso:
     ros2 run palpado_ur seguir_superficie
-    ros2 run palpado_ur seguir_superficie --ros-args -p distancia:=0.02 -p fuerza_objetivo:=1.5
+    chrt -f 45 taskset -c 7 ros2 run palpado_ur seguir_superficie --ros-args \
+  -p longitud_palo:=0.67 -p signo_fuerza:=1 \
+  -p puntos:="[-0.027, 0.031, 0.002, 0.056, 0.027, 0.029, 0.0, 0.0]"
 """
 
 import csv
@@ -60,6 +62,8 @@ class SeguidorSuperficie(Node):
         # Trayectoria
         p('direccion', [1.0, 0.0])     # XY en el frame 'base' (el mismo que el pendant)
         p('distancia', 0.02)           # m a recorrer en contacto
+        p('puntos', [0.0])             # ruta XY relativa al contacto: [x1, y1, x2, y2, ...] (m)
+        p('tolerancia_punto', 0.0005)  # m: distancia para dar un punto por alcanzado
         # Fuerzas (N)
         p('fuerza_objetivo', 1.5)      # contacto deseado, muy suave
         p('fuerza_contacto', 1.0)      # umbral para detectar el primer contacto
@@ -78,7 +82,7 @@ class SeguidorSuperficie(Node):
         p('vz_max', 0.003)
         # Límites (m)
         p('bajada_max', 0.04)          # cuánto baja como máximo buscando contacto
-        p('limite_z', 0.01)            # variación máxima de altura respecto al primer contacto
+        p('limite_z', 0.05)            # variación máxima de altura respecto al primer contacto
         p('subida', 0.01)              # cuánto sube al terminar
         # Varios
         p('longitud_palo', 0.15)
@@ -91,6 +95,14 @@ class SeguidorSuperficie(Node):
         d = np.array(g('direccion'), dtype=float)[:2]
         self.dir = d / np.linalg.norm(d)
         self.distancia = float(g('distancia'))
+        lista = [float(v) for v in g('puntos')]
+        if len(lista) >= 2:
+            if len(lista) % 2:
+                raise ValueError('puntos debe tener un número par de valores: x1, y1, x2, y2, ...')
+            self.puntos_rel = np.array(lista).reshape(-1, 2)   # cada fila = (x, y) relativo
+        else:
+            self.puntos_rel = None                              # sin ruta: modo direccion/distancia
+        self.tol_punto = float(g('tolerancia_punto'))
         self.f_ref, self.f_cont = float(g('fuerza_objetivo')), float(g('fuerza_contacto'))
         self.f_max = float(g('fuerza_max'))
         self.signo = int(g('signo_fuerza'))
@@ -296,6 +308,12 @@ class SeguidorSuperficie(Node):
                 self.t_ok = ahora
             elif ahora - self.t_ok > 0.5:
                 self.p_inicio = p.copy()
+                if self.puntos_rel is not None:
+                    # Ruta absoluta = punto de contacto + desplazamientos relativos
+                    self.ruta = [self.p_inicio[:2] + q for q in self.puntos_rel]
+                    self.idx = 0                    # punto al que se dirige
+                    self.s_acum = 0.0               # recorrido total en XY
+                    self.p_prev = p[:2].copy()
                 self.cambiar_estado(SIGUIENDO)
             if ahora - self.t_estado > 5.0:
                 self.abortar('no se estabiliza la fuerza en 5 s')
@@ -303,18 +321,43 @@ class SeguidorSuperficie(Node):
                 self.abortar('se salió de limite_z estabilizando')
 
         elif e == SIGUIENDO:
-            s = float(np.dot(p[:2] - self.p_inicio[:2], self.dir))
-            if s >= self.distancia:
-                self.enviar()
-                self.z_fin = p[2]
-                self.cambiar_estado(SUBIENDO)
-                return
+            resto = None
+            if self.puntos_rel is not None:
+                # --- Modo ruta: ir de punto en punto ---
+                self.s_acum += float(np.linalg.norm(p[:2] - self.p_prev))   # recorrido total
+                self.p_prev = p[:2].copy()
+                s = self.s_acum
+                delta = self.ruta[self.idx] - p[:2]          # vector hasta el punto objetivo
+                resto = float(np.linalg.norm(delta))
+                if resto < self.tol_punto:                    # punto alcanzado
+                    self.get_logger().info(f'Punto {self.idx + 1}/{len(self.ruta)} alcanzado')
+                    self.idx += 1
+                    self.pendiente = ut.EstimadorPendiente()  # nueva dirección: pendiente desconocida
+                    if self.idx >= len(self.ruta):            # era el último: parar y subir
+                        self.enviar()
+                        self.z_fin = p[2]
+                        self.cambiar_estado(SUBIENDO)
+                        return
+                    delta = self.ruta[self.idx] - p[:2]
+                    resto = float(np.linalg.norm(delta))
+                self.dir = delta / resto                      # dirección hacia el punto objetivo
+            else:
+                # Modo anterior: línea recta con direccion y distancia
+                s = float(np.dot(p[:2] - self.p_inicio[:2], self.dir))
+                if s >= self.distancia:
+                    self.enviar()
+                    self.z_fin = p[2]
+                    self.cambiar_estado(SUBIENDO)
+                    return
+
             if abs(p[2] - self.z_contacto) > self.lim_z:
                 self.abortar(f'altura fuera de ±{self.lim_z*1000:.0f} mm respecto al contacto')
                 return
             self.pendiente.agregar(s, p[2])
             v, vz = ut.ley_seguimiento(f, self.f_ref, self.kp, self.bm, self.v_av, self.e_par,
                                        self.pendiente.pendiente(), self.vz_max)
+            if resto is not None:
+                v = min(v, 2.0 * resto)                # frena al acercarse al punto (2 mm/s a 1 mm)
             self.enviar(self.dir * v, vz)
             self.registro.append([ahora - self.t0, s, p[0], p[1], p[2], f, v, vz])
             if ahora - self.t_log > 0.5:
