@@ -1,0 +1,27 @@
+palpador:
+  ros__parameters:
+    # --- Herramienta (MÍDELO) ---
+    longitud_palo: 0.15        # m, desde la cara de la brida hasta el centro de la punta
+    radio_punta: 0.0           # m, si la punta es una bola pon su radio (p. ej. 0.003)
+
+    # --- Barrido (objeto de ~10 cm + 2 cm de margen por lado para ver los bordes) ---
+    lado_x: 0.14
+    lado_y: 0.14
+    paso: 0.02                 # 0.02 -> 8x8 = 64 toques (prueba). 0.01 -> 15x15 = 225
+    profundidad_max: 0.06      # m que baja como máximo desde la altura de inicio
+    z_minimo: -1.0           # m sobre la base del robot: la punta nunca baja de aquí
+
+    # --- Velocidades ---
+    vel_palpado: 0.01          # m/s buscando contacto (no subir de ~0.02 con un palo)
+    vel_traslado: 0.05         # m/s entre puntos
+    acel: 0.1                  # m/s^2
+
+    poner_a_cero_ft: true
+    simular_contacto: false    # true SOLO con use_mock_hardware:=true
+    carpeta_salida: "~/palpado_datos"
+
+    # --- Normalmente no hace falta tocar ---
+    grupo_moveit: "ur_manipulator"
+    frame_base: "base_link"
+    frame_brida: "tool0"
+    controlador: "scaled_joint_trajectory_controller"
