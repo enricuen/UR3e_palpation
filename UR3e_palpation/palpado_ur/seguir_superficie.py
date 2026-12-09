@@ -61,19 +61,20 @@ class SeguidorSuperficie(Node):
         p = self.declare_parameter
         # Trayectoria
         p('direccion', [1.0, 0.0])     # XY en el frame 'base' (el mismo que el pendant)
-        p('distancia', 0.02)           # m a recorrer en contacto
+        p('distancia', 0.02)           # Distancia a recorrer en linea recta (solo si no se pasan puntos)
         p('puntos', [0.0])             # ruta XY relativa al contacto: [x1, y1, x2, y2, ...] (m)
         p('tolerancia_punto', 0.0005)  # m: distancia para dar un punto por alcanzado
+        p('desplazamiento_max', 0.1)   # m: ningún punto puede estar más lejos que esto del contacto
         # Fuerzas (N)
-        p('fuerza_objetivo', 1.5)      # contacto deseado, muy suave
+        p('fuerza_objetivo', 1.5)      # contacto deseado, muy suave. Fuerza que el controlador intenta mantener
         p('fuerza_contacto', 1.0)      # umbral para detectar el primer contacto
-        p('fuerza_max', 10.0)          # por encima: parar y retirarse
+        p('fuerza_max', 10.0)          # Fuerza máxima registrada antes de abortar
         p('signo_fuerza', 0)           # 0 = automático; +1/-1 para fijarlo
         # Control
-        p('kp', 0.0005)                # (m/s)/N
-        p('banda_muerta', 0.1)         # N
-        p('error_parada', 1.0)         # N: con este error el avance se detiene
-        p('fc_filtro', 15.0)           # Hz
+        p('kp', 0.0005)                # (m/s)/N 
+        p('banda_muerta', 0.1)         # N Fuerza que marca la fuerza mínima del error para que actúe el control proporcional
+        p('error_parada', 1.0)         # N: error máximo de fuerza que puede haber, si se supera se frena el avance
+        p('fc_filtro', 15.0)           # Hz Frecuencia de corte del filtro paso bajo que se aplica a la fuerza medida. 
         p('frecuencia', 100.0)         # Hz del lazo
         # Velocidades (m/s)
         p('vel_bajada', 0.001)
@@ -82,7 +83,7 @@ class SeguidorSuperficie(Node):
         p('vz_max', 0.003)
         # Límites (m)
         p('bajada_max', 0.04)          # cuánto baja como máximo buscando contacto
-        p('limite_z', 0.05)            # variación máxima de altura respecto al primer contacto
+        p('limite_z', 0.05)          # variación máxima de altura respecto al primer contacto
         p('subida', 0.01)              # cuánto sube al terminar
         # Varios
         p('longitud_palo', 0.15)
@@ -100,6 +101,12 @@ class SeguidorSuperficie(Node):
             if len(lista) % 2:
                 raise ValueError('puntos debe tener un número par de valores: x1, y1, x2, y2, ...')
             self.puntos_rel = np.array(lista).reshape(-1, 2)   # cada fila = (x, y) relativo
+            # Seguridad: un error al teclear (0.56 en vez de 0.056) no debe mandar el robot lejos
+            d_max = float(g('desplazamiento_max'))
+            lejos = float(np.linalg.norm(self.puntos_rel, axis=1).max())
+            if lejos > d_max:
+                raise ValueError(f'Hay un punto a {lejos*1000:.0f} mm del contacto: '
+                                 f'más que desplazamiento_max ({d_max*1000:.0f} mm)')
         else:
             self.puntos_rel = None                              # sin ruta: modo direccion/distancia
         self.tol_punto = float(g('tolerancia_punto'))
@@ -119,31 +126,34 @@ class SeguidorSuperficie(Node):
 
         for nombre, v in (('fuerza_objetivo', self.f_ref), ('fuerza_max', self.f_max)):
             if v <= 0:
-                raise ValueError(f'{nombre} debe ser > 0')
-        if not self.f_cont < self.f_max or not self.f_ref < self.f_max:
+                raise ValueError(f'{nombre} debe ser > 0') #Comprobación de que las fuerzas de referencia y máxima introducidas sean mayores a 0
+        if not self.f_cont < self.f_max or not self.f_ref < self.f_max: #   Comprobación de que la fuerza de referencia y de contacto sean menores a la máxima
             raise ValueError('fuerza_contacto y fuerza_objetivo deben ser menores que fuerza_max')
-        if max(self.v_baj, self.v_av, self.v_sub, self.vz_max) > 0.02:
+        if max(self.v_baj, self.v_av, self.v_sub, self.vz_max) > 0.02:  #Comprobación de que todas las velocidades deben estar por debajo de 0.02
             raise ValueError('Velocidades por encima de 20 mm/s: no permitidas en este nodo')
 
+        #Subscripciones a los topic tf del driver para obtener transformadas
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
-        grupo_ctrl = MutuallyExclusiveCallbackGroup()
+        grupo_ctrl = MutuallyExclusiveCallbackGroup() #Grupo de callbacks que NO se ejecutan a la vez (se turnan)
         grupo_srv = ReentrantCallbackGroup()
-        self.pub_twist = self.create_publisher(TwistStamped, '/twist_controller/twist', 10)
+        self.pub_twist = self.create_publisher(TwistStamped, '/twist_controller/twist', 10) #Publicador para enviar velocidades lineales y angulares al robot
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                          durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.pub_nube = self.create_publisher(PointCloud2, 'perfil_contacto', qos)
+        self.pub_nube = self.create_publisher(PointCloud2, 'perfil_contacto', qos) #Publica los puntos con los que la punta toca la superficie
         self.create_subscription(WrenchStamped, g('topic_fuerza'), self.cb_fuerza, 10,
-                                 callback_group=grupo_ctrl)
+                                 callback_group=grupo_ctrl) #Subscripción al sensor de fuerza del robot
+        
+        #Creación de clientes que solicitan un servicio
         self.cli_cero = self.create_client(Trigger, '/io_and_status_controller/zero_ftsensor',
-                                           callback_group=grupo_srv)
+                                           callback_group=grupo_srv) #Pone a 0 el sensor de fuerza
         self.cli_lista = self.create_client(ListControllers,
                                             '/controller_manager/list_controllers',
-                                            callback_group=grupo_srv)
+                                            callback_group=grupo_srv) #Pregunta por los controladores disponibles
         self.cli_switch = self.create_client(SwitchController,
                                              '/controller_manager/switch_controller',
-                                             callback_group=grupo_srv)
+                                             callback_group=grupo_srv) #Cambia de controlador, activa twist_controllery desactiva otros, luego hace el proceso inverso
         self.grupo_ctrl = grupo_ctrl
 
         # Estado compartido (todo se toca desde el mismo grupo de callbacks)
@@ -166,6 +176,7 @@ class SeguidorSuperficie(Node):
         self.controladores_previos = []
 
     # ------------------------------------------------------------------ utilidades
+    #Se utiliza al lanzar algunos clientes para controlar que la respuesta llegue en un tiempo máximo permitido
     def esperar(self, fut, timeout, que):
         t0 = time.monotonic()
         while not fut.done():
@@ -174,12 +185,14 @@ class SeguidorSuperficie(Node):
             time.sleep(0.005)
         return fut.result()
 
+    #Calcula la posición de la punta en base a las transforadas    
     def punta(self):
         tf = self.tf_buffer.lookup_transform(self.frame_base, self.frame_brida, Time())
         t, q = tf.transform.translation, tf.transform.rotation
         R = ut.quat_a_matriz(q.x, q.y, q.z, q.w)
         return np.array([t.x, t.y, t.z]) + R @ np.array([0.0, 0.0, self.L]), R
 
+    #Construye y publica un mensaje con las velocidades para el robot
     def enviar(self, v_xy=(0.0, 0.0), vz=0.0):
         m = TwistStamped()
         m.header.frame_id = self.frame_base
@@ -187,16 +200,19 @@ class SeguidorSuperficie(Node):
         m.twist.linear.x, m.twist.linear.y, m.twist.linear.z = float(v_xy[0]), float(v_xy[1]), float(vz)
         self.pub_twist.publish(m)
 
+    #Envia un mensaje con velocidad 0 para parar el robot
     def parar(self):
         for _ in range(5):
             self.enviar()
             time.sleep(0.005)
 
+    #Cambia el estado de la máquina de estados a uno nuevo que se pasa como argumento
     def cambiar_estado(self, nuevo):
         self.get_logger().info(f'-> {nuevo}')
         self.estado = nuevo
         self.t_estado = time.monotonic()
 
+    #Función de emergencia que se llama cuando ocurre un error, se guarda el motivo y se cambia el estado a ABORTANDO o FIN según corresponda
     def abortar(self, motivo, retirar=True):
         if self.estado in (ABORTANDO, FIN):
             return
@@ -209,17 +225,21 @@ class SeguidorSuperficie(Node):
         else:
             self.finalizar()
 
+    #Función que se llama al finalizar el proceso, envía un mensaje de parada, cambia el estado a FIN y activa el evento terminado
     def finalizar(self):
         self.enviar()
         self.activo = False
         self.estado = FIN
         self.terminado.set()
 
+    
     # ------------------------------------------------------------------ callbacks
+    #Función que se ejecuta cada vez que llega un mensaje del sensor de fuerza, calcula la fuerza en el sistema de referencia de la base y filtra la componente Z. También detecta el primer contacto y aborta si la fuerza supera el máximo permitido.
     def cb_fuerza(self, msg):
         ahora = time.monotonic()
         f = np.array([msg.wrench.force.x, msg.wrench.force.y, msg.wrench.force.z])
-        if self.R_fuerza is None or not self.activo:
+        #Obtiene la matriz de rotación del extremo respecto a la base del robot
+        if self.R_fuerza is None or not self.activo: 
             try:
                 tf = self.tf_buffer.lookup_transform(self.frame_base, msg.header.frame_id, Time())
                 q = tf.transform.rotation
@@ -230,7 +250,7 @@ class SeguidorSuperficie(Node):
         dt = 0.002 if self.t_msg_ant is None else ahora - self.t_msg_ant
         self.t_msg_ant = ahora
         self.t_fuerza = ahora
-        self.fz = self.filtro.actualizar(float((self.R_fuerza @ f)[2]), dt)
+        self.fz = self.filtro.actualizar(float((self.R_fuerza @ f)[2]), dt)#Transforma las fuerzas del sensor al sistema de referencia de la base y se queda con la componente z para filtrar la fuerza en esa dirección
         # Detección del primer contacto a 500 Hz con la fuerza sin filtrar:
         # se para en el acto, sin esperar al lazo de 100 Hz.
         if self.activo and self.estado == BAJANDO:
@@ -244,6 +264,7 @@ class SeguidorSuperficie(Node):
         if self.activo and np.linalg.norm(f) > self.f_max and self.estado not in (ABORTANDO, FIN):
             self.abortar(f'fuerza {np.linalg.norm(f):.2f} N > fuerza_max {self.f_max} N')
 
+
     def contacto_detectado(self, fz_bruta):
         if self.signo == 0:
             self.signo = 1 if fz_bruta > 0 else -1
@@ -255,11 +276,8 @@ class SeguidorSuperficie(Node):
         self.z_contacto = self.z_actual
         self.get_logger().info(f'CONTACTO a z = {self.z_contacto*1000:.2f} mm '
                                f'(F = {abs(fz_bruta):.2f} N)')
-        self.cambiar_estado(ESTABILIZANDO)
+        self.cambiar_estado(ESTABILIZANDO)#Deja de bajar y pasa a estabilizar la fuerza de contacto para mantenerla en el valor deseado. Se pasa a este estado cuando se detecta el primer contacto con la superficie.
         self.t_ok = time.monotonic()
-
-
-#COMENTAR A PARTIR DE AQUI
 
     def bucle(self):
         if not self.activo:
@@ -340,7 +358,8 @@ class SeguidorSuperficie(Node):
                         return
                     delta = self.ruta[self.idx] - p[:2]
                     resto = float(np.linalg.norm(delta))
-                self.dir = delta / resto                      # dirección hacia el punto objetivo
+                # max(...) evita dividir por cero si dos puntos seguidos coinciden
+                self.dir = delta / max(resto, 1e-6)           # dirección hacia el punto objetivo
             else:
                 # Modo anterior: línea recta con direccion y distancia
                 s = float(np.dot(p[:2] - self.p_inicio[:2], self.dir))
@@ -357,7 +376,7 @@ class SeguidorSuperficie(Node):
             v, vz = ut.ley_seguimiento(f, self.f_ref, self.kp, self.bm, self.v_av, self.e_par,
                                        self.pendiente.pendiente(), self.vz_max)
             if resto is not None:
-                v = min(v, 2.0 * resto)                # frena al acercarse al punto (2 mm/s a 1 mm)
+                v = min(v, 2.0 * resto)                # frena al acercarse al punto (1 mm/s a 0.5 mm)
             self.enviar(self.dir * v, vz)
             self.registro.append([ahora - self.t0, s, p[0], p[1], p[2], f, v, vz])
             if ahora - self.t_log > 0.5:
